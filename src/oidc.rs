@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use openidconnect::{
     AuthenticationFlow, AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier,
     RedirectUrl, Scope, TokenResponse,
-    core::{CoreClient, CoreProviderMetadata, CoreResponseType},
+    core::{CoreClient, CoreIdToken, CoreProviderMetadata, CoreResponseType},
     reqwest,
 };
 use serde::{Deserialize, Serialize};
@@ -118,6 +118,30 @@ impl Provider {
         let client = client!(self, fresh);
         let claims = id_token.claims(&client.id_token_verifier(), &nonce).map_err(|e| anyhow::anyhow!("ID token rejected: {e}"))?;
         Ok(identity(claims))
+    }
+
+    /// Edge SSO: verify the ID token a trusted sign-in proxy forwarded ("Authorization: Bearer"). Same signature, issuer
+    /// and expiry checks as the callback, but the audience is the proxy's client id and there is no nonce (the proxy
+    /// ran the browser flow). Who may sign in is still decided by `allowed` and `is_admin`.
+    pub async fn verify_edge(&self, raw: &str) -> anyhow::Result<Identity> {
+        let aud = self.cfg.edge_audience.clone().ok_or_else(|| anyhow::anyhow!("Edge SSO is not configured"))?;
+        let token: CoreIdToken = raw.parse().map_err(|_| anyhow::anyhow!("not an ID token"))?;
+        let no_nonce = |_: Option<&Nonce>| Ok(());
+        let client = CoreClient::from_provider_metadata(self.metadata().await?, ClientId::new(aud.clone()), None);
+        if let Ok(claims) = token.claims(&client.id_token_verifier(), no_nonce) {
+            return Ok(identity(claims));
+        }
+        // Keys may have rotated since we last looked: refresh once and verify again.
+        let fresh = fetch(&self.cfg, &self.http).await?;
+        *self.meta.write().await = (fresh.clone(), Instant::now());
+        let client = CoreClient::from_provider_metadata(fresh, ClientId::new(aud), None);
+        let claims = token.claims(&client.id_token_verifier(), no_nonce).map_err(|e| anyhow::anyhow!("ID token rejected: {e}"))?;
+        Ok(identity(claims))
+    }
+
+    /// Whether `ip` (the TCP peer, not a forwarded header) is a proxy allowed to present an Edge SSO token.
+    pub fn edge_peer_trusted(&self, ip: std::net::IpAddr) -> bool {
+        self.cfg.edge_audience.is_some() && self.cfg.edge_trusted_proxies.iter().any(|n| n.contains(&ip))
     }
 
     /// Whether this identity may use the app (domain allow-list, verified email).

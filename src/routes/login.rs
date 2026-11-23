@@ -1,6 +1,6 @@
 use axum::{
     extract::{Query, State},
-    http::header,
+    http::{HeaderMap, header},
     response::{IntoResponse, Response},
 };
 use rusqlite::{OptionalExtension, params};
@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::{F, flash_to, render_anon, to};
 use crate::{
     AppState, audit,
-    auth::{self, AnySession, ClientIp},
+    auth::{self, AnySession, ClientIp, PeerIp},
     config::AuthMode,
     error::{AppError, AppResult},
     oidc::Pending,
@@ -34,10 +34,27 @@ fn with_cookie(mut resp: Response, cookie: String) -> Response {
     resp
 }
 
-pub async fn login_page(State(state): State<AppState>, AnySession(s): AnySession, Query(q): Query<Next>) -> AppResult<Response> {
+#[derive(Deserialize)]
+pub struct LoginQuery {
+    #[serde(default)]
+    next: String,
+    /// `?manual=1`: show the page even when Edge SSO would sign the browser in (after signing out).
+    #[serde(default)]
+    manual: Option<String>,
+}
+
+pub async fn login_page(State(state): State<AppState>, AnySession(s): AnySession, PeerIp(peer_ip): PeerIp, Query(q): Query<LoginQuery>) -> AppResult<Response> {
     if s.user_id.is_some() {
         return Ok(to(&safe_next(&q.next)));
     }
+    // Already signed in at the front door: no page, no click. Not after a refusal (a message is waiting) or a sign-out (?manual),
+    // and only for a request that came through a trusted proxy, so a direct visit still gets the form.
+    let auto = state.oidc.as_ref().is_some_and(|p| p.cfg.auto_edge && p.edge_peer_trusted(peer_ip));
+    if auto && q.manual.is_none() && !auth::has_flashes(&state, &s).await? {
+        let next = percent_encoding::utf8_percent_encode(&safe_next(&q.next), percent_encoding::NON_ALPHANUMERIC).to_string();
+        return Ok(to(&format!("/login/edge?next={next}")));
+    }
+    let q = Next { next: q.next };
     render_anon(
         &state,
         &s,
@@ -46,6 +63,7 @@ pub async fn login_page(State(state): State<AppState>, AnySession(s): AnySession
             next => safe_next(&q.next),
             password_login => state.config.password_login(),
             sso_name => state.oidc.as_ref().map(|o| o.cfg.display_name.clone()),
+            edge => state.oidc.as_ref().is_some_and(|o| o.cfg.edge_audience.is_some()),
             local => state.config.auth == AuthMode::Local,
         },
     )
@@ -158,7 +176,9 @@ pub async fn logout(State(state): State<AppState>, AnySession(s): AnySession, Cl
         auth::discard_workspace_if_signed_out(&state, uid).await?;
         audit::log(&state, Some(uid), "", &ip.to_string(), "logout", "").await;
     }
-    Ok(with_cookie(to("/login"), cookie).into_response())
+    // With auto_edge a plain /login would sign straight back in.
+    let back = if state.oidc.as_ref().is_some_and(|p| p.cfg.auto_edge) { "/login?manual=1" } else { "/login" };
+    Ok(with_cookie(to(back), cookie).into_response())
 }
 
 // ── Board single sign-on ─────────────────────────────────────────────────────
@@ -223,9 +243,54 @@ pub async fn sso_callback(
             return fail("Single sign-on didn't work. Please try again, or ask your administrator.").await;
         }
     };
+    finish_sso(&state, &s, &ip.to_string(), &provider, id, &pending.next, "single sign-on").await
+}
+
+/// Edge SSO: Caddy sends this path through oauth2-proxy, which signs the browser in and adds the provider's ID token as
+/// `Authorization: Bearer`. The token is verified here, and the same domain list and admin list as a normal sign-in decide
+/// who gets in. Only a trusted proxy (OIDC_EDGE_TRUSTED_PROXIES) may present one.
+pub async fn sso_edge(
+    State(state): State<AppState>,
+    AnySession(s): AnySession,
+    ClientIp(ip): ClientIp,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    Query(q): Query<Next>,
+) -> AppResult<Response> {
+    let Some(provider) = state.oidc.clone().filter(|p| p.cfg.edge_audience.is_some()) else { return Err(AppError::NotFound) };
+    let fail = |msg: &str| flash_to(&state, &s, "danger", msg.to_string(), "/login");
+    let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).filter(|t| t.len() <= 8192);
+    let (true, Some(token)) = (provider.edge_peer_trusted(peer_ip), token) else {
+        audit::log(&state, None, "", &ip.to_string(), "login.failed", "Edge SSO: no token, or not from a trusted proxy").await;
+        return fail("Single sign-on didn't work. Please try again, or ask your administrator.").await;
+    };
+    if !state.login_limiter.check(ip) {
+        return fail("Too many attempts. Wait a minute and try again.").await;
+    }
+    let id = match provider.verify_edge(token).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!("Edge SSO failed: {e:#}");
+            audit::log(&state, None, "", &ip.to_string(), "login.failed", "Edge SSO").await;
+            return fail("Single sign-on didn't work. Please try again, or ask your administrator.").await;
+        }
+    };
+    finish_sso(&state, &s, &ip.to_string(), &provider, id, &safe_next(&q.next), "Edge SSO").await
+}
+
+/// Allow-list checks, account lookup or creation, and the new session: shared by the callback and Edge SSO.
+async fn finish_sso(
+    state: &AppState,
+    s: &auth::Session,
+    ip: &str,
+    provider: &crate::oidc::Provider,
+    id: crate::oidc::Identity,
+    next: &str,
+    how: &str,
+) -> AppResult<Response> {
     if let Err(msg) = provider.allowed(&id) {
-        audit::log(&state, None, id.email.as_deref().unwrap_or(""), &ip.to_string(), "login.refused", "domain not allowed").await;
-        return fail(&msg).await;
+        audit::log(state, None, id.email.as_deref().unwrap_or(""), ip, "login.refused", "domain not allowed").await;
+        return flash_to(state, s, "danger", msg, "/login").await;
     }
     let make_admin = provider.is_admin(&id);
     let (uid, username) = state
@@ -263,9 +328,9 @@ pub async fn sso_callback(
             Ok((uid, username))
         })
         .await?;
-    let cookie = auth::rotate_session(&state, &s, Some(uid), None).await?;
-    audit::log(&state, Some(uid), &username, &ip.to_string(), "login", "single sign-on").await;
-    Ok(with_cookie(to(&pending.next), cookie))
+    let cookie = auth::rotate_session(state, s, Some(uid), None).await?;
+    audit::log(state, Some(uid), &username, ip, "login", how).await;
+    Ok(with_cookie(to(next), cookie))
 }
 
 // ── Local mode ───────────────────────────────────────────────────────────────

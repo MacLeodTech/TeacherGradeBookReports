@@ -362,6 +362,18 @@ pub async fn add_flash(state: &AppState, session: &Session, kind: &str, msg: imp
         .await
 }
 
+/// Whether the session has a message waiting to be shown (without taking it).
+pub async fn has_flashes(state: &AppState, session: &Session) -> AppResult<bool> {
+    let hash = session.token_hash.clone();
+    state
+        .db
+        .call(move |c| {
+            let cur: Option<String> = c.query_row("SELECT flash FROM sessions WHERE token_hash = ?1", [&hash], |r| r.get(0)).optional()?;
+            Ok(cur.is_some_and(|s| s != "[]" && !s.is_empty()))
+        })
+        .await
+}
+
 pub async fn take_flashes(state: &AppState, session: &Session) -> AppResult<Vec<Flash>> {
     let hash = session.token_hash.clone();
     state
@@ -511,6 +523,17 @@ impl FromRequestParts<AppState> for ClientIp {
         }
         let ip = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()).unwrap_or(IpAddr::from([127, 0, 0, 1]));
         Ok(ClientIp(ip))
+    }
+}
+
+/// The TCP peer itself, never a forwarded header: for deciding whether a request really came from our proxy.
+pub struct PeerIp(pub IpAddr);
+
+impl FromRequestParts<AppState> for PeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, Self::Rejection> {
+        Ok(PeerIp(parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()).unwrap_or(IpAddr::from([127, 0, 0, 1]))))
     }
 }
 
