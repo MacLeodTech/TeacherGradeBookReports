@@ -29,6 +29,7 @@ hmac = "0.13.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 minijinja = { version = "3.1.0", features = ["urlencode", "serde"] }
 open = "5.4.5"
+ipnet = "2"
 openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "rustls-tls", "timing-resistant-secret-traits"] }
 pbkdf2 = "0.13.0"
 percent-encoding = "2.3.2"

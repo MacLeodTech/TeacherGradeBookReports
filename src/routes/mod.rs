@@ -48,6 +48,7 @@ pub fn router(state: AppState) -> Router {
         .route("/logout", post(login::logout))
         .route("/login/oidc", get(login::sso_start))
         .route("/login/oidc/callback", get(login::sso_callback))
+        .route("/login/edge", get(login::sso_edge))
         .route("/launch", get(login::launch))
         .route("/quit", post(login::quit))
         // The workbook file

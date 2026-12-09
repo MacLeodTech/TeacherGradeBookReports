@@ -41,6 +41,12 @@ pub struct Oidc {
     pub admin_emails: Vec<String>,
     /// Keep the password form too (for a break-glass admin account).
     pub allow_password_login: bool,
+    /// Edge SSO: the client id of the sign-in proxy (oauth2-proxy) whose forwarded ID token `/login/edge` accepts.
+    pub edge_audience: Option<String>,
+    /// Edge SSO: the proxies (addresses or CIDR ranges) allowed to present that token. Required with an audience.
+    pub edge_trusted_proxies: Vec<ipnet::IpNet>,
+    /// Edge SSO: `/login` passes a browser that came through a trusted proxy straight to `/login/edge`.
+    pub auto_edge: bool,
 }
 
 /// Runtime configuration from environment variables.
@@ -118,10 +124,23 @@ impl Config {
                 allowed_domains: list("OIDC_ALLOWED_DOMAINS"),
                 admin_emails: list("OIDC_ADMIN_EMAILS"),
                 allow_password_login: flag("ALLOW_PASSWORD_LOGIN", false),
+                edge_audience: var("OIDC_EDGE_AUDIENCE"),
+                auto_edge: flag("OIDC_AUTO_EDGE", false),
+                edge_trusted_proxies: list("OIDC_EDGE_TRUSTED_PROXIES")
+                    .iter()
+                    .map(|n| n.parse::<ipnet::IpNet>().or_else(|_| n.parse::<std::net::IpAddr>().map(ipnet::IpNet::from)))
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| anyhow::anyhow!("OIDC_EDGE_TRUSTED_PROXIES must be addresses or CIDR ranges, e.g. 172.18.0.0/16"))?,
             })
         } else {
             None
         };
+        if let Some(o) = &oidc
+            && o.edge_audience.is_some()
+            && o.edge_trusted_proxies.is_empty()
+        {
+            anyhow::bail!("OIDC_EDGE_AUDIENCE needs OIDC_EDGE_TRUSTED_PROXIES: only the sign-in proxy may present a token");
+        }
         Ok(Config {
             bind: var("BIND").unwrap_or_else(|| "0.0.0.0:8000".into()),
             legacy_db_path: Some(PathBuf::from(var("LEGACY_DB_PATH").unwrap_or_else(|| data_dir.join("users.db").display().to_string()))),

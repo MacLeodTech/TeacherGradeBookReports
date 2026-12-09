@@ -16,6 +16,7 @@
         {% else %}
         {% if sso_name %}
         <a class="btn btn-primary w-100 mb-3" href="/login/oidc?next={{ next | urlencode }}"><i class="bi bi-building"></i> Sign in with {{ sso_name }}</a>
+        {% if edge %}<a class="btn btn-outline-primary w-100 mb-3" href="/login/edge?next={{ next | urlencode }}"><i class="bi bi-shield-check"></i> Continue with Edge SSO</a>{% endif %}
         {% if password_login %}<div class="text-center text-muted small mb-3">or with a Gradebook password</div>{% endif %}
         {% endif %}
         {% if password_login %}

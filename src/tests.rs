@@ -621,6 +621,7 @@ mod idp {
     use serde_json::{Value, json};
 
     pub const CLIENT_ID: &str = "gradebook-test";
+    pub const EDGE_AUDIENCE: &str = "edge-proxy-test";
 
     /// What the provider will say about whoever signs in with a given code.
     #[derive(Clone)]
@@ -654,6 +655,24 @@ mod idp {
             .with_state(idp.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         idp
+    }
+
+    impl Idp {
+        /// An ID token as the sign-in proxy would forward it: any audience, no nonce, issued `age_mins` ago.
+        pub fn mint(&self, aud: &str, subject: &str, email: &str, verified: bool, ttl_mins: i64) -> String {
+            let now = chrono::Utc::now();
+            let claims = CoreIdTokenClaims::new(
+                IssuerUrl::new(self.issuer.clone()).unwrap(),
+                vec![Audience::new(aud.into())],
+                now + chrono::Duration::minutes(ttl_mins),
+                now - chrono::Duration::minutes(10),
+                StandardClaims::new(SubjectIdentifier::new(subject.into()))
+                    .set_email(Some(EndUserEmail::new(email.into())))
+                    .set_email_verified(Some(verified)),
+                EmptyAdditionalClaims {},
+            );
+            CoreIdToken::new(claims, self.key.as_ref(), CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256, None, None).unwrap().to_string()
+        }
     }
 
     async fn discovery(State(idp): State<Idp>) -> Json<Value> {
@@ -730,6 +749,9 @@ async fn board_single_sign_on() {
             allowed_domains: vec!["board.example".into()],
             admin_emails: vec!["head@board.example".into()],
             allow_password_login: false,
+            edge_audience: Some(idp::EDGE_AUDIENCE.into()),
+            edge_trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+            auto_edge: false,
         });
     })
     .await;
@@ -781,6 +803,94 @@ async fn board_single_sign_on() {
     assert!(users.ok().text().contains("SSO") && !users.text().contains("Create account"));
     let audit = h.get("/admin/audit").await.text();
     assert!(audit.contains("single sign-on") && audit.contains("domain not allowed"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn edge_call(c: &mut Client, token: Option<String>) -> Resp {
+    let mut req = Request::get("/login/edge?next=/terms");
+    if let Some(t) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    c.send(req.body(Body::empty()).unwrap()).await
+}
+
+#[tokio::test]
+async fn edge_single_sign_on() {
+    let idp = idp::start().await;
+    let issuer = idp.issuer.clone();
+    let (app, dir, _state) = app_with(Storage::Memory, |c| {
+        c.auth = crate::config::AuthMode::Oidc;
+        c.admin_username = None;
+        c.admin_password = None;
+        c.oidc = Some(crate::config::Oidc {
+            issuer,
+            client_id: idp::CLIENT_ID.into(),
+            client_secret: Some("secret".into()),
+            public_url: "http://gradebook.test".into(),
+            display_name: "Example Board".into(),
+            allowed_domains: vec!["board.example".into()],
+            admin_emails: vec![],
+            allow_password_login: false,
+            edge_audience: Some(idp::EDGE_AUDIENCE.into()),
+            edge_trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+            auto_edge: false,
+        });
+    })
+    .await;
+    let mut c = Client::new(app.clone());
+    assert!(c.get("/login").await.ok().text().contains("Continue with Edge SSO"));
+    let good = idp.mint(idp::EDGE_AUDIENCE, "e-1", "Ms.Lee@Board.Example", true, 30);
+    edge_call(&mut c, Some(good)).await.redirects_to("/terms");
+    assert!(c.get("/profile").await.text().contains("ms.lee@board.example"));
+
+    // Every refusal lands on the login page with no session.
+    let refused = [
+        ("no token", None),
+        ("this app's own audience", Some(idp.mint(idp::CLIENT_ID, "e-2", "a@board.example", true, 30))),
+        ("some other audience", Some(idp.mint("someone-else", "e-2", "a@board.example", true, 30))),
+        ("expired", Some(idp.mint(idp::EDGE_AUDIENCE, "e-2", "a@board.example", true, -5))),
+        ("wrong domain", Some(idp.mint(idp::EDGE_AUDIENCE, "e-3", "x@gmail.com", true, 30))),
+        ("garbage", Some("not.a.jwt".to_string())),
+    ];
+    for (why, token) in refused {
+        let mut o = Client::new(app.clone());
+        edge_call(&mut o, token).await.redirects_to("/login");
+        o.get("/").await.redirects_to("/login");
+        let _ = why;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn auto_edge_skips_the_login_page_but_not_after_a_refusal() {
+    let idp = idp::start().await;
+    let issuer = idp.issuer.clone();
+    let (app, dir, _state) = app_with(Storage::Memory, |c| {
+        c.auth = crate::config::AuthMode::Oidc;
+        c.admin_username = None;
+        c.admin_password = None;
+        c.oidc = Some(crate::config::Oidc {
+            issuer,
+            client_id: idp::CLIENT_ID.into(),
+            client_secret: Some("secret".into()),
+            public_url: "http://gradebook.test".into(),
+            display_name: "Example Board".into(),
+            allowed_domains: vec!["board.example".into()],
+            admin_emails: vec![],
+            allow_password_login: false,
+            edge_audience: Some(idp::EDGE_AUDIENCE.into()),
+            edge_trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+            auto_edge: true,
+        });
+    })
+    .await;
+    let mut c = Client::new(app.clone());
+    c.get("/login?next=/terms").await.redirects_to("/login/edge?next=%2Fterms");
+    assert!(c.get("/login?manual=1").await.ok().text().contains("Continue with Edge SSO"));
+    // A refused token leaves a message waiting: the page must show it, not bounce again.
+    let bad = idp.mint(idp::EDGE_AUDIENCE, "e-9", "x@gmail.com", true, 30);
+    edge_call(&mut c, Some(bad)).await.redirects_to("/login");
+    assert!(c.get("/login").await.ok().text().contains("Continue with Edge SSO"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
