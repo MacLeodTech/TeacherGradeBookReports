@@ -21,6 +21,7 @@ jobs:
     permissions:
       contents: read
       packages: write # push to ghcr.io/<owner>/teachergradebookreports
+      id-token: write # keyless cosign signing
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/teachergradebookreports
     steps:
@@ -53,6 +54,7 @@ jobs:
             type=sha,prefix=sha-,format=short
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
@@ -63,3 +65,12 @@ jobs:
           cache-from: type=gha
           # PR caches can't be read by other branches, so only main writes one.
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+
+      # Signed by digest, so the version tags that release.yml adds later are covered too.
+      - name: Install cosign
+        if: github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
+
+      - name: Sign the image (keyless, by digest)
+        if: github.event_name != 'pull_request'
+        run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
