@@ -94,6 +94,7 @@ jobs:
     needs: find
     if: needs.find.outputs.run_id != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       packages: write
     steps:
@@ -119,6 +120,7 @@ jobs:
       !cancelled() && needs.find.result == 'success' &&
       (needs.find.outputs.run_id != '' || needs.binaries.result == 'success')
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: write
       actions: read
