@@ -18,6 +18,7 @@ jobs:
   build:
     name: Build image
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write # push to ghcr.io/<owner>/teachergradebookreports
