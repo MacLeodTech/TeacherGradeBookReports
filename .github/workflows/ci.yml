@@ -111,10 +111,10 @@ jobs:
       contents: read
       packages: write
 
-  # Once the tests pass, point `main` and `latest` at this commit's image.
+  # Once the tests pass, point `main` at this commit's image, and `latest` too when it is being released.
   latest:
     name: Tag image as latest
-    needs: [test, binaries, image]
+    needs: [next, test, binaries, image]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -127,9 +127,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Tag
+        env:
+          RELEASE: ${{ needs.next.outputs.tag }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/teachergradebookreports"
-          docker buildx imagetools create -t "$image:main" -t "$image:latest" "$image:sha-${GITHUB_SHA::7}"
+          tags=(-t "$image:main")
+          [ -z "$RELEASE" ] || tags+=(-t "$image:latest")
+          docker buildx imagetools create "${tags[@]}" "$image:sha-${GITHUB_SHA::7}"
 
   # ── Releases ───────────────────────────────────────────────────────────────
   # Everything passed on main: tag the commit, then publish the downloads and

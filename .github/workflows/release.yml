@@ -106,12 +106,15 @@ jobs:
       - name: Tag
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/teachergradebookreports"
           v="${TAG#v}"
-          docker buildx imagetools create \
-            -t "$image:$v" -t "$image:${v%.*}" -t "$image:${v%%.*}" \
-            "$image:sha-${GITHUB_SHA::7}"
+          tags=(-t "$image:$v" -t "$image:${v%.*}" -t "$image:${v%%.*}")
+          # A tag pushed by hand moves `latest` too, unless a higher version is already out.
+          highest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" -q '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          [ "$TAG" != "$highest" ] || tags+=(-t "$image:latest")
+          docker buildx imagetools create "${tags[@]}" "$image:sha-${GITHUB_SHA::7}"
 
   publish:
     name: Publish the release
