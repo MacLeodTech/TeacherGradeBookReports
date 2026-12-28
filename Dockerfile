@@ -2,7 +2,7 @@
 # cargo-chef builds the dependencies in their own layer, from a recipe that
 # leaves out the app's own version, so bumping the version (or changing any app
 # code) reuses the cached dependencies instead of compiling them all again.
-FROM lukemathwalker/cargo-chef:0.1.78-rust-1-slim-bookworm@sha256:c784743d0bc1411f21b2f942974f8845c0d94955ed4e6c702a561eb4dfc6fdf4 AS chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-slim-bookworm@sha256:102fc157a5c220cd0894f7f71f4133b12530b28e44d657c6c3ff3ddbe6fb7913 AS chef
 WORKDIR /build
 
 FROM chef AS planner
